@@ -1,0 +1,87 @@
+# parke 웹(parke.originalshq.com)을 S3 + CloudFront에 배포한다(Netlify에서 옮김, 2026-11-28).
+# AWS 쪽 설정과 만든 순서는 originalshq 저장소 infra/web/parke/README.md. 자원은 parke 전용 AWS 계정(parke-prod)에 있다.
+#
+# main에 푸시하면 돈다. 손으로도: Actions 탭 › "Deploy (CloudFront)" › Run workflow (main).
+# 1. npm run build(tsc -b && vite build). Firebase 웹 API 키는 저장소 비밀 VITE_API_KEY에서 빌드 단계에만 넘긴다.
+# 2. 키 없이(OIDC) AWS 역할 parke-github-deploy를 빌려 S3에 올린다. assets/(이름에 해시)를 먼저 1년 캐시로, 나머지는
+#    매번 확인(no-cache)으로. 옛 assets는 열어 둔 탭을 위해 7일 두었다가 지운다.
+# 3. CloudFront 캐시를 비운다(/*).
+name: Deploy (CloudFront)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-2
+  AWS_ROLE: arn:aws:iam::370220193412:role/parke-github-deploy
+  BUCKET: parke-prod-web-370220193412-ap-northeast-2-an
+  DISTRIBUTION_ID: E2925RKAB5IGXX
+  KEEP_OLD_ASSETS_DAYS: 7
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build
+        env:
+          VITE_API_KEY: ${{ secrets.VITE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VITE_API_KEY" ]; then
+            echo "저장소 비밀 VITE_API_KEY가 없어요" >&2
+            exit 1
+          fi
+          npm ci --no-audit --no-fund --loglevel=error
+          npm run build
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload to S3
+        run: |
+          set -euo pipefail
+          aws s3 sync dist/assets "s3://$BUCKET/assets" --only-show-errors \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 sync dist "s3://$BUCKET" --only-show-errors --delete \
+            --exclude "assets/*" --exclude "_redirects" --cache-control "no-cache"
+
+      - name: Remove old assets
+        run: |
+          set -euo pipefail
+          CUTOFF=$(date -u -d "$KEEP_OLD_ASSETS_DAYS days ago" +%Y-%m-%dT%H:%M:%S+00:00)
+          aws s3api list-objects-v2 --bucket "$BUCKET" --prefix assets/ --output json > "$RUNNER_TEMP/assets.json"
+          jq -c --arg cutoff "$CUTOFF" '[(.Contents // [])[] | select(.LastModified < $cutoff) | {Key}]' \
+            "$RUNNER_TEMP/assets.json" > "$RUNNER_TEMP/old.json"
+          COUNT=$(jq length "$RUNNER_TEMP/old.json")
+          for START in $(seq 0 1000 $((COUNT - 1))); do
+            jq -c --argjson s "$START" '{Objects: .[$s:$s + 1000], Quiet: true}' "$RUNNER_TEMP/old.json" \
+              > "$RUNNER_TEMP/batch.json"
+            aws s3api delete-objects --bucket "$BUCKET" --delete "file://$RUNNER_TEMP/batch.json" > /dev/null
+          done
+          echo "지운 옛 화면 파일: $COUNT개($CUTOFF 전)"
+
+      - name: Invalidate CloudFront
+        run: |
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*" \
+            --query Invalidation.Id --output text
